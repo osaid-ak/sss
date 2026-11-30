@@ -14,7 +14,8 @@
           "people": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
           "dates": { "type": "string", "description": "e.g. today, this week and next, 20th Nov to 25th Nov" },
           "note": { "type": "string" },
-          "sick": { "type": "boolean", "description": "true when the person is off sick (\"jawad is off sick\"); the calendar then shows a thermometer-face emoji beside the name" }
+          "sick": { "type": "boolean", "description": "true when the person is off sick (\"jawad is off sick\"); the calendar then shows a thermometer-face emoji beside the name" },
+          "emergency": { "type": "boolean", "description": "true when the person is off on emergency leave (\"jawad has an emergency\", \"family emergency\"); the calendar then shows a siren emoji beside the name. Never together with sick: if it could be either, ask" }
         },
         "required": ["op", "people", "dates"],
         "additionalProperties": false
@@ -49,10 +50,11 @@
           "name": { "type": "string" },
           "queue": { "enum": ["phase1", "vip", "both"] },
           "shift": { "type": "string", "description": "late, a clock (10.30, 6pm), hours (7pm-4am), or usual (also original, own: the person's own roster hours; queue and roles stay)" },
+          "copyFrom": { "type": "string", "description": "one other day whose hours, break and split the person works on the dates: a date (2026-11-23, 23 Nov), last monday, monday 23 nov, monday last week. Instead of shift, not with it. The calendar answers with the hours and refuses a day the person was off" },
           "dates": { "type": "string" }
         },
         "required": ["op", "name", "dates"],
-        "anyOf": [{ "required": ["queue"] }, { "required": ["shift"] }],
+        "anyOf": [{ "required": ["queue"] }, { "required": ["shift"] }, { "required": ["copyFrom"] }],
         "additionalProperties": false
       },
       {

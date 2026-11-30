@@ -203,6 +203,8 @@ let next = clone(baseCal);
 next.people[0].start = 6;                                                     // changed hours
 next.people.push(person("Zed"));                                              // added to roster
 next.leaves.push({ id: "lv1", name: "Ammana", start: "2026-11-18", end: "2026-11-19", status: "pending" });
+next.leaves.push({ id: "lv-sk", name: "Raza", start: "2026-11-20", end: "2026-11-20", status: "approved", sick: true });
+next.leaves.push({ id: "lv-em", name: "Ammana", start: "2026-11-24", end: "2026-11-24", status: "approved", emergency: true });
 next.lateCover["2026-11-30"] = { phase1: "Qasim" };                          // late cover
 next.days["2026-11-16"] = { people: [person("Raza")], lineBars: [], weekendCover: null }; // a weekday edited by hand
 next.holidays.push({ id: "h1", name: "Winter break", start: "2026-12-20", end: "2026-12-31", status: "draft", offs: {}, hours: {} });
@@ -214,6 +216,7 @@ const text = (await planLog()).slice(0, (await planLog()).length - before).map(e
 check("an hours change is logged", /Changed Raza's shift or break/.test(text));
 check("a roster addition is logged", /Added Zed to the roster/.test(text));
 check("a leave request is logged", /Requested leave for Ammana \(Wed 18 Nov to Thu 19 Nov\)/.test(text));
+check("approved sick leave and approved emergency leave are logged as such", /Added approved sick leave for Raza/.test(text) && /Added approved emergency leave for Ammana/.test(text));
 check("late cover is logged with the date", /Added Phase 1 late shift cover Qasim for Mon 30 Nov/.test(text));
 check("a hand-edited weekday is logged", /Edited the schedule for Mon 16 Nov/.test(text));
 check("a holiday plan is logged", /Created holiday plan "Winter break"/.test(text));
@@ -582,6 +585,17 @@ check("command: without the 6pm Zarminay leaves nothing for Raza's anchor, so it
   check("command: the sick leave is stored with sick: true and the read API lists the person as away with sick: true", r.ok && r.cal.leaves.some(l => l.name === "Jawad" && l.sick === true) && sickDay.away.some(a => a.name === "Jawad" && a.sick === true));
   const plain = cmd([{ op: "off", people: ["jawad"], dates: "today" }]);
   check("command: a plain off is not sick", plain.ok && !/sick/.test(plain.result.summary.join(" ")));
+  // emergency leave: the same as sick leave with its own reason
+  const em = cmd([{ op: "off", people: ["jawad"], dates: "today", emergency: true }]);
+  check("command: off with emergency: true is stored as emergency leave (not sick) and the summary says so", em.ok && em.cal.leaves.some(l => l.name === "Jawad" && l.emergency === true && !l.sick) && /is off on emergency leave/.test(em.result.summary.join(" ")) && !/sick/.test(em.result.summary.join(" ")));
+  const emDay = em.ok && intercomPlan({ updatedAt: "x", calendar: em.cal }, "2026-11-18", 1, NOW, { live: null, emails: [] }).days[0];
+  check("command: the read API lists the person as away with emergency: true (and not sick: true); an ordinary leave has neither", em.ok && emDay.away.length === 1 && emDay.away[0].emergency === true && emDay.away[0].sick === undefined && emDay.away[0].kind === "pto" && !("emergency" in intercomPlan({ updatedAt: "x", calendar: plain.cal }, "2026-11-18", 1, NOW, { live: null, emails: [] }).days[0].away[0]));
+  check("command: the leave's note says emergency leave, and sick and emergency together is refused with a question", /^Emergency leave, added by/.test(em.cal.leaves.find(l => l.emergency).note) && !cmd([{ op: "off", people: ["jawad"], dates: "today", sick: true, emergency: true }]).ok && /either sick or emergency/.test(cmd([{ op: "off", people: ["jawad"], dates: "today", sick: true, emergency: true }]).errors.join(" ")));
+  check("command: emergency leave counts as leave for coverage exactly like sick leave (the same needs, the same alerts)", JSON.stringify(emDay.needsCover) === JSON.stringify(sickDay.needsCover) && JSON.stringify(emDay.covers) === JSON.stringify(sickDay.covers));
+  const emBack = cmd([{ op: "off", people: ["jawad"], dates: "this week", emergency: true }, { op: "back", people: ["jawad"], dates: "today" }]);
+  check("command: 'back' cancels emergency leave for the day named and the rest stays emergency leave", emBack.ok && emBack.cal.leaves.filter(l => l.status === "approved").every(l => l.emergency === true));
+  const emUndo = undoCommand({ updatedAt: "x", calendar: em.cal }, { undo: em.undo, summary: em.result.summary }, NOW);
+  check("command: undo removes the emergency leave", !emUndo.cal.leaves.some(l => l.emergency));
 }
 // the golden phrases handed to the Slack side: every one is accepted (or refused for the stated reason) by the real command logic
 import { readFileSync } from "node:fs";
@@ -589,6 +603,7 @@ const golden = JSON.parse(readFileSync(new URL("../handoff/slack-calendar/golden
 const goldenBad = golden.filter(g => {
   const r = cmd(g.ops);
   if (g.ok && r.ok && Array.isArray(g.expect) && !g.expect.every(t => r.result.summary.join(" ").includes(t))) return true;
+  if (!g.ok && !r.ok && g.why && !(r.errors || []).join(" ").toLowerCase().includes(String(g.why).toLowerCase())) return true;
   return g.ok ? !(r.ok && r.result.summary.length) : r.ok;
 });
 check("golden phrases for the Slack side (" + golden.length + "): each is accepted, or refused for its stated reason", goldenBad.length === 0 && golden.length >= 25);
@@ -628,6 +643,14 @@ const planBefore = await (await get("/api/team/plan", who.session)).text();
 const prev = await wpost("/api/v1/calendar/command", WK, base);
 const prevBody = await prev.json();
 check("write API: with no dryRun it is a preview: it says exactly what would change and writes nothing", prev.status === 200 && prevBody.dryRun === true && prevBody.summary[0] === "Ammana is off Fri 20 Nov to Tue 24 Nov (approved leave)." && prevBody.previewHash && (await (await get("/api/team/plan", who.session)).text()) === planBefore);
+const emPrev = await (await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { ops: [{ op: "off", people: ["ammana"], dates: "25th Nov", emergency: true }] }))).json();
+check("write API: a preview of emergency leave says so, writes nothing, and the same day as sick leave reads differently", /Ammana is off on emergency leave Wed 25 Nov \(approved leave\)\./.test((emPrev.summary || [])[0] || "") && (await (await get("/api/team/plan", who.session)).text()) === planBefore);
+const bothPrev = await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { ops: [{ op: "off", people: ["ammana"], dates: "25th Nov", sick: true, emergency: true }] }));
+check("write API: sick and emergency together is a 422 that asks which", bothPrev.status === 422 && /either sick or emergency/.test(JSON.stringify(await bothPrev.json())));
+const cpApi = await (await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { ops: [{ op: "move", name: "ammana", shift: "8pm-5am", dates: "2026-11-23" }, { op: "move", name: "ammana", copyFrom: "monday 23 nov", dates: "2026-11-25" }] }))).json();
+check("write API: copyFrom goes through the route: the preview says the hours and the day, and writes nothing", (cpApi.summary || []).some(l => /^Ammana works 8pm–5am Wed 25 Nov, same as Mon 23 Nov\.$/.test(l)) && (await (await get("/api/team/plan", who.session)).text()) === planBefore);
+const cpAlready = await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { ops: [{ op: "move", name: "ammana", copyFrom: "2026-11-16", dates: "2026-11-25" }] }));
+check("write API: hours that already match are a 422 'nothing changes', not an empty write", cpAlready.status === 422 && /already works those hours/.test(JSON.stringify(await cpAlready.json())));
 check("write API: applying needs a command id", (await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { dryRun: false }))).status === 400);
 check("write API: an apply whose preview no longer matches is refused and changes nothing", (await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { dryRun: false, commandId: "cmd-apply-0001", previewHash: "stale" }))).status === 409 && (await (await get("/api/team/plan", who.session)).text()) === planBefore);
 const applied = await wpost("/api/v1/calendar/command", WK, Object.assign({}, base, { dryRun: false, commandId: "cmd-apply-0002", previewHash: prevBody.previewHash }));
@@ -755,6 +778,92 @@ check("with no keys configured every call is refused", (await keyed("/api/v1/int
   check("swap tag: the person who now works the late shift reads 'Swap - Late Shift' (the other one plain 'Swap'); the hover text is the swap sentence", sl.ok && tagOf(sl, "Ivan") === "Swap - Late Shift" && tagOf(sl, "Zarminay") === "Swap" && /swapped shifts with Zarminay: working 10:30pm–7:30am/.test(cvr(sl.cal, "2026-12-01").covers.find(c => c.name === "Ivan").text));
   const sv = runR([{ op: "swap", a: "Ivan", b: "Raza", dates: "2026-12-01" }]);
   check("swap tag: two VIP reps on ordinary shifts stay '(Swap)'", sv.ok && tagOf(sv, "Ivan") === "Swap" && tagOf(sv, "Raza") === "Swap");
+  // anchor shifts are VIP seats: a Phase 1 rep whose own hours equal an anchor (8pm-5am) leaving them opens no anchor shift
+  const anchCal = clone(relCal);
+  anchCal.people.push(RP("Samira", { roles: { phase1: true }, queue: "phase1", group: "Phase 1", start: 8, len: 18, brk: 16 }));
+  anchCal.leaves = [{ id: "an1", name: "Schanzae", start: "2026-12-01", end: "2026-12-01", status: "approved" }];
+  const ph1 = runR([{ op: "takeover", name: "Samira", from: "Schanzae", dates: "2026-12-01" }], { updatedAt: "x", calendar: anchCal });
+  check("anchor: a Phase 1 rep with 8pm-5am hours taking over someone's shift does not leave 'Anchor shift 8pm-5am VIP uncovered'", ph1.ok && !ph1.result.needsCover.some(n => /Samira is covering/.test(n.text)) && !cvr(ph1.cal, "2026-12-01").needsCover.some(n => /Samira is covering/.test(n.text)));
+  // (Jawad is the block's Phase 1 person here, so the 8pm-5am anchor is legitimately open on those nights: the point is that Samira's own hours open nothing)
+  const vip8 = runR([{ op: "move", name: "Jawad", shift: "late", dates: "2026-12-02" }], { updatedAt: "x", calendar: anchCal });
+  check("anchor: a VIP rep who really holds the 8pm-5am anchor (Jawad) moved elsewhere still opens it", vip8.ok && cvr(vip8.cal, "2026-12-02").needsCover.some(n => n.kind === "anchor" && /Anchor shift 8pm–5am/.test(n.text)));
+}
+
+// 11. copy a person's hours from another day (move with copyFrom)
+{
+  const P1 = (name, extra) => CMD(name, Object.assign({ roles: { phase1: true }, queue: "phase1", group: "Phase 1" }, extra || {}));
+  // Ayeshah normally works 8pm-5am and Qasim 7pm-4am (on the standard clock)
+  const cpCal = {
+    people: [P1("Ayeshah", { start: 8, brk: 16 }), P1("Qasim", { start: 6, brk: 14 }), P1("Laraib", { start: 4, brk: 12 }), CMD("Ivan"), CMD("Ivanka"), CMD("Raza", { start: 4, brk: 12 }), CMD("Jawad", { start: 8, brk: 16 })],
+    vipPlan: { blocks: [], readAt: "x" }, leaves: [], holidays: [], lateCover: {}, changes: {}, lineBars: [], sheetPlan: { hours: {}, line: [] },
+    // days that have passed, with Ayeshah's hours edited by hand on them (what the bot cannot see)
+    days: {
+      "2026-10-27": { v: 2, ovr: { Ayeshah: { start: 6, len: 18, brk: 14 } } },   // summer clock: 6pm-3am PKT
+      "2026-11-03": { v: 2, ovr: { Ayeshah: { start: 12, len: 18, brk: 20 } } },  // standard clock: 9pm-6am PKT
+      "2026-11-23": { v: 2, ovr: { Ayeshah: { start: 6, len: 18, brk: 14 } } },
+      "2026-11-30": { v: 2, ovr: { Ayeshah: { start: 12, len: 18, brk: 20 } } }
+    }
+  };
+  const cpDoc = { updatedAt: "2026-12-01T00:00:00.000Z", calendar: cpCal };
+  const NOWC = Date.parse("2026-12-01T05:00:00Z");
+  const runC = (ops, doc, today) => planCommand(doc || cpDoc, { commandId: "c-cp", today: today || "2026-12-01", actor: { email: "ann@example.com" }, ops }, null, NOWC);
+  const pc = (cal, k, n) => makeEngine(cal, null, NOWC).resolveDay(k).people.find(p => p.name === n);
+  const err = r => (r.errors || []).join(" ");
+  const sum = r => (r.result ? r.result.summary : []).join(" | ");
+
+  // 1. a day that was moved by hand: "ayeshah will be doing the 7-4 shift similar to last week" (the bot sends the date of last week's day)
+  const c1 = runC([{ op: "move", name: "Ayeshah", shift: "7pm-4am", dates: "2026-12-02" }, { op: "move", name: "Ayeshah", copyFrom: "2026-12-02", dates: "2026-12-04" }]);
+  check("copy: the hours of a day (a hand move) are copied onto another day: start, length and break are the same", c1.ok && ["start", "len", "brk"].every(f => pc(c1.cal, "2026-12-04", "Ayeshah")[f] === pc(c1.cal, "2026-12-02", "Ayeshah")[f]) && pc(c1.cal, "2026-12-04", "Ayeshah").start !== pc(cpCal, "2026-12-04", "Ayeshah").start);
+  check("copy: the summary says the hours and the day they come from", c1.result.summary.some(l => l === "Ayeshah works 7pm–4am Fri 4 Dec, same as Wed 2 Dec."));
+  // 2. the source day was a cover: what they actually worked is copied, and the summary says so
+  const c2 = runC([{ op: "off", people: ["Qasim"], dates: "2026-12-02" }, { op: "takeover", name: "Ayeshah", from: "Qasim", dates: "2026-12-02" }, { op: "move", name: "Ayeshah", copyFrom: "2026-12-02", dates: "2026-12-07" }]);
+  check("copy: Ayeshah covering Qasim on one day and 'the same as that day' on another gives Qasim's 7pm-4am hours and break", c2.ok && pc(c2.cal, "2026-12-07", "Ayeshah").start === pc(cpCal, "2026-12-07", "Qasim").start && pc(c2.cal, "2026-12-07", "Ayeshah").brk === pc(cpCal, "2026-12-07", "Qasim").brk && /Ayeshah works 7pm–4am Mon 7 Dec, same as Wed 2 Dec\./.test(sum(c2)));
+  check("copy: ...and the summary mentions the cover", c2.result.summary.some(l => l === "Ayeshah was covering Qasim on Wed 2 Dec: the hours copied are the ones Ayeshah actually worked."));
+  // 3. the person was off that day: refused with the exact reason, nothing changes
+  const c3 = runC([{ op: "off", people: ["Laraib"], dates: "2026-12-02" }, { op: "move", name: "Laraib", copyFrom: "2026-12-02", dates: "2026-12-07" }]);
+  check("copy: a person who was off on the source day is refused: 'wasn't working Wed 2 Dec, so there are no hours to copy.'", !c3.ok && err(c3) === "Step 2: Laraib wasn't working Wed 2 Dec, so there are no hours to copy." && !c3.cal);
+  // 4. several target days: the same hours on each
+  const c4 = runC([{ op: "move", name: "Ayeshah", shift: "7pm-4am", dates: "2026-12-02" }, { op: "move", name: "Ayeshah", copyFrom: "2026-12-02", dates: "2026-12-07 to 2026-12-11" }]);
+  check("copy: several days get the same hours each, in one summary line", c4.ok && ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"].every(k => pc(c4.cal, k, "Ayeshah").start === pc(c4.cal, "2026-12-02", "Ayeshah").start) && c4.result.summary.some(l => l === "Ayeshah works 7pm–4am Mon 7 Dec to Fri 11 Dec, same as Wed 2 Dec."));
+  // 5. refusals for the source, and for the op
+  const one = (extra, name) => runC([Object.assign({ op: "move", name: name || "Ayeshah", dates: "2026-12-08" }, extra)]);
+  check("copy: a Sunday source is refused with the reason", /Sun 6 Dec is a Sunday/.test(err(one({ copyFrom: "2026-12-06" }))));
+  check("copy: a Saturday source is refused (the Weekend Cover sheet decides those hours)", /Sat 5 Dec is a Saturday/.test(err(one({ copyFrom: "2026-12-05" }))));
+  check("copy: a day far outside the plan is refused", /too far from today/.test(err(one({ copyFrom: "2025-01-06" }))) && /too far from today/.test(err(one({ copyFrom: "2028-01-03" }))));
+  check("copy: a week is not one day, so the bot is told to name the day", /is 5 days: name the one day/.test(err(one({ copyFrom: "next week" }))));
+  check("copy: both a shift and copyFrom is refused", /either a shift or a day to copy/.test(err(one({ shift: "late", copyFrom: "2026-12-02" }))));
+  check("copy: an unknown name says so, and a name that could be two people asks which", /don't know anyone called "Zed"/.test(err(one({ copyFrom: "2026-11-30" }, "Zed"))) && /could mean Ivan or Ivanka/.test(err(one({ copyFrom: "2026-11-30" }, "iv"))));
+  // 6. source equals target, and hours that already match
+  const c6 = runC([{ op: "move", name: "Ayeshah", shift: "7pm-4am", dates: "2026-12-02" }, { op: "move", name: "Ayeshah", copyFrom: "2026-12-02", dates: "2026-12-02" }]);
+  check("copy: the source day equal to the target day is 'no change' and says so", c6.ok && c6.result.summary.some(l => /Wed 2 Dec is the day the hours come from, so Ayeshah's hours there stay as they are\./.test(l)));
+  const c7 = runC([{ op: "move", name: "Ayeshah", copyFrom: "2026-12-03", dates: "2026-12-04" }]);
+  check("copy: hours that already match are 'no change' and nothing is stored (a single step is a clear 'nothing changes')", !c7.ok && /nothing changes: Ayeshah already works those hours Fri 4 Dec/.test(err(c7)));
+  const c7b = runC([{ op: "move", name: "Ayeshah", shift: "7pm-4am", dates: "2026-12-02" }, { op: "move", name: "Ayeshah", copyFrom: "2026-12-03", dates: "2026-12-04" }]);
+  check("copy: in a command that changes something else too, matching hours are reported as 'no change' without failing", c7b.ok && c7b.result.summary.some(l => l === "Ayeshah already works the hours of Thu 3 Dec Fri 4 Dec: no change."));
+  // 7. across a clock change: the same ET hours, so an hour later in PKT after the first Sunday of November (the summer clock ends on 1 Nov 2026)
+  const c8 = runC([{ op: "move", name: "Ayeshah", copyFrom: "2026-10-27", dates: "2026-11-04" }], cpDoc, "2026-11-02");
+  check("copy: from a summer-clock day (6pm-3am) to a winter-clock day the copy keeps the ET hours: 7pm-4am PKT, the break an hour later too", c8.ok && pc(c8.cal, "2026-11-04", "Ayeshah").start === 8 && pc(c8.cal, "2026-11-04", "Ayeshah").brk === 16 && pc(c8.cal, "2026-11-04", "Ayeshah").len === 18 && c8.result.summary.some(l => l === "Ayeshah works 7pm–4am Wed 4 Nov, same as Tue 27 Oct.") && !c8.result.summary.some(l => /was on cover hours|was covering/.test(l)));
+  const c9 = runC([{ op: "move", name: "Ayeshah", copyFrom: "2026-11-03", dates: "2027-07-13" }], cpDoc, "2026-11-02");
+  check("copy: from a winter-clock day (9pm-6am) to a summer date the hours move an hour earlier in PKT (8pm-5am), the break with them", c9.ok && pc(c9.cal, "2027-07-13", "Ayeshah").start === 10 && pc(c9.cal, "2027-07-13", "Ayeshah").brk === 18 && /Ayeshah works 8pm–5am Tue 13 Jul, same as Tue 3 Nov\./.test(sum(c9)));
+  const c9b = runC([{ op: "move", name: "Ayeshah", copyFrom: "2026-10-27", dates: "2026-11-04, 2027-07-13" }], cpDoc, "2026-11-02");
+  check("copy: one command over days on both clocks gives one sentence per set of hours", c9b.ok && c9b.result.summary.filter(l => /^Ayeshah works/.test(l)).length === 2);
+  // 8. undo restores the old hours
+  const un = undoCommand({ updatedAt: "x", calendar: c4.cal }, { undo: c4.undo, summary: c4.result.summary }, NOWC);
+  check("copy: undo restores the old hours on every target day (and the hand move that came in the same command)", pc(un.cal, "2026-12-07", "Ayeshah").start === pc(cpCal, "2026-12-07", "Ayeshah").start && pc(un.cal, "2026-12-02", "Ayeshah").start === pc(cpCal, "2026-12-02", "Ayeshah").start && Object.keys(un.cal.changes).length === 0);
+  // 9. copy never touches the queue or the covers, and never moves anyone in Intercom
+  const planOf = cal => intercomPlan({ updatedAt: "x", calendar: cal }, "2026-12-07", 1, NOWC, { live: null, emails: [] }).days[0];
+  check("copy: no queue moves and no Intercom decision comes from copying hours (only hours shifts are stored)", JSON.stringify(planOf(cpCal).queues) === JSON.stringify(planOf(c4.cal).queues) && JSON.stringify(planOf(cpCal).decisions) === JSON.stringify(planOf(c4.cal).decisions) && c4.cal.changes["2026-12-07"].every(c => c.type === "shift" && c.shift.kind === "hours"));
+  // 10. copy with a queue in the same step: the queue is a separate change
+  const c10 = runC([{ op: "move", name: "Ayeshah", shift: "7pm-4am", dates: "2026-12-02" }, { op: "move", name: "Ayeshah", copyFrom: "2026-12-02", queue: "vip", dates: "2026-12-07" }]);
+  check("copy: with a queue in the same step the person also moves to that queue", c10.ok && pc(c10.cal, "2026-12-07", "Ayeshah").roles.vip === true && pc(c10.cal, "2026-12-07", "Ayeshah").start === pc(c10.cal, "2026-12-02", "Ayeshah").start && c10.result.summary.some(l => /Ayeshah moved to VIP Mon 7 Dec\./.test(l)));
+  // 11. the day can be said in words (today is Tue 1 Dec)
+  const words = t => runC([{ op: "move", name: "Ayeshah", copyFrom: t, dates: "2026-12-08" }]);
+  const from = t => { const r = words(t); return r.ok ? (r.result.summary.find(l => /same as/.test(l)) || "").replace(/^.*same as /, "").replace(/\.$/, "") : err(r); };
+  check("copy: 'last monday' is Mon 30 Nov, 'monday last week' and 'monday 23 nov' and '23 nov' are Mon 23 Nov, 'yesterday' is a Monday too", from("last monday") === "Mon 30 Nov" && from("monday last week") === "Mon 23 Nov" && from("monday 23 nov") === "Mon 23 Nov" && from("23 nov") === "Mon 23 Nov" && from("23rd Nov 2026") === "Mon 23 Nov" && from("yesterday") === "Mon 30 Nov");
+  check("copy: a weekday that does not match the date is refused with what the date really is", /Mon 23 Nov is not a Tuesday \(it is a Monday\)/.test(from("tuesday 23 nov")));
+  // 12. the stored change is a plain hours shift with its own break and split, for the target days only
+  const stored = c4.cal.changes["2026-12-07"].find(c => c.type === "shift");
+  check("copy: the stored change carries the break and split and who asked, and nothing is stored on the source day by the copy itself", stored.shift.kind === "hours" && Number.isFinite(stored.shift.brk) && "split" in stored.shift && stored.by === "Ann" && stored.via === "Slack" && c4.cal.changes["2026-12-02"].length === 1);
 }
 
 console.log(failed ? failed + " failed" : "all passed");

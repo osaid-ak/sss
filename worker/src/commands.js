@@ -6,12 +6,15 @@
 // the calendar's own plan (leave, covers, and per-night changes that apply to the nights named and nothing else).
 //
 // Operations:
-//   { op: "off",      people: ["Jawad"], dates, note?, sick? }                  approved leave on those days (sick: true = off sick, shown with a thermometer face)
+//   { op: "off",      people: ["Jawad"], dates, note?, sick?, emergency? }     approved leave on those days (sick: true = off sick, shown with a thermometer face;
+//                                                                                emergency: true = emergency leave, shown with a siren; never both)
 //   { op: "back",     people: ["Jawad"], dates }                               cancel leave on those days (the rest of the leave stays)
 //   { op: "takeover", name: "Raza", from: "Jawad", shift?, release?, dates }    Raza works Jawad's queue and shift on those nights; "shift" names
 //                                                                                the shift when it is not Jawad's own that night (the 6pm anchor he left);
 //                                                                                release: true sends Jawad back to usual hours ("replaces" rather than "covers")
-//   { op: "move",     name: "Jawad", queue?: "phase1"|"vip"|"both", shift?, dates }   other queue and/or other hours on those nights
+//   { op: "move",     name: "Jawad", queue?: "phase1"|"vip"|"both", shift?, copyFrom?, dates }   other queue and/or other hours on those nights;
+//                                                                                copyFrom: one day (a date, or "last monday", "monday 23 nov"): the person works the
+//                                                                                hours, break and split they had that day (covers and hand edits included)
 //   { op: "swap",     a: "Jawad", b: "Raza", dates }                            the two exchange shifts and queues on those nights
 //   { op: "cover",    kind: "late"|"phase1"|"p1q"|"anchor", name, for?, dates } the calendar's own cover slots (late shift VIP / Phase 1, Phase 1 queue,
 //                                                                                the anchor a late-shift cover or a moved person left)
@@ -21,6 +24,8 @@
 
 import { makeEngine, coversForDay, slotLabel, dstSlots, nightAnchorKey, ANCHORS, VIP_LATE_LEN, START_MIN, SLOT_MIN, SLOTS, isSaturday, isSunday } from "./covers.js";
 import { resolveDates, DateError, dayLabel, addDays } from "./dates.js";
+
+const WD_INDEX = w => { const m = /^(sun|mon|tue|wed|thu|fri|sat)[a-z]*$/.exec(String(w || "")); return m ? ["sun", "mon", "tue", "wed", "thu", "fri", "sat"].indexOf(m[1]) : -1; };
 
 const clone = v => JSON.parse(JSON.stringify(v));
 export class OpError extends Error {}
@@ -136,6 +141,39 @@ const shiftLabel = (shift, key) => {
   return slotLabel(shift.start) + "–" + slotLabel(shift.start + shift.len);
 };
 
+// The one day whose hours are copied: a date ("2026-11-23", "23 nov", "23rd Nov 2026"), "last monday", "monday 23 nov" or "monday last week".
+// A week or a list is not one day; Sundays and Saturdays have no weekday hours; a day far outside the plan is refused.
+function sourceDay(spec, todayKey) {
+  const fail = m => { throw new OpError(m); };
+  const raw = spec && typeof spec === "object" ? (spec.date || spec.text || spec.from) : spec;
+  const text = String(raw == null ? "" : raw).trim().toLowerCase().replace(/\s+/g, " ");
+  if (!text) fail("which day should the hours be copied from? (copyFrom is missing)");
+  const dowOf = k => new Date(Date.parse(k)).getUTCDay();
+  const mondayOfKey = k => addDays(k, dowOf(k) === 0 ? -6 : 1 - dowOf(k));
+  let key = null, m;
+  if ((m = text.match(/^(?:last|previous|past)\s+([a-z]+)$/)) && WD_INDEX(m[1]) >= 0) {
+    // the most recent such weekday before today (a week ago when today is that weekday)
+    const d = (dowOf(todayKey) - WD_INDEX(m[1]) + 7) % 7 || 7;
+    key = addDays(todayKey, -d);
+  } else if ((m = text.match(/^([a-z]+)\s+(?:of\s+)?last week$/)) && WD_INDEX(m[1]) >= 0) {
+    key = addDays(mondayOfKey(todayKey), -7 + ((WD_INDEX(m[1]) + 6) % 7));
+  } else {
+    let body = text, said = -1;
+    if ((m = text.match(/^([a-z]+)[,\s]+(\d.*|[a-z]+\s+\d.*)$/)) && WD_INDEX(m[1]) >= 0) { said = WD_INDEX(m[1]); body = m[2]; }
+    let r;
+    try { r = resolveDates(body, todayKey); } catch (e) { if (e instanceof DateError) fail(e.message); throw e; }
+    if (r.dates.length !== 1) fail('"' + text + '" is ' + r.dates.length + " days: name the one day to copy the hours from");
+    key = r.dates[0];
+    // a date written without a year that landed far ahead means the most recent one
+    if (!/\d{4}/.test(body) && key > addDays(todayKey, 180)) key = String(Number(key.slice(0, 4)) - 1) + key.slice(4);
+    if (said >= 0 && dowOf(key) !== said) fail(dayLabel(key) + " is not a " + ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][said] + " (it is a " + ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][dowOf(key)] + ")");
+  }
+  if (isSunday(key)) fail(dayLabel(key) + " is a Sunday and the floor is closed, so there are no hours to copy");
+  if (isSaturday(key)) fail(dayLabel(key) + " is a Saturday: its hours come from the Weekend Cover sheet, so they cannot be copied to a weekday");
+  if (key < addDays(todayKey, -120) || key > addDays(todayKey, 365)) fail(dayLabel(key) + " is too far from today to copy hours from (up to 120 days back or a year ahead)");
+  return key;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- the command
 // -> { ok: true, cal, result, undo } or { ok: false, errors: [text] }
 export function planCommand(doc, req, live, nowMs) {
@@ -221,6 +259,8 @@ export function planCommand(doc, req, live, nowMs) {
       if (!names.length) throw new OpError("who is off? a name is missing");
       const use = days(op, { saturday: true });
       const sick = op.sick === true || op.sick === "true";
+      const emergency = op.emergency === true || op.emergency === "true";
+      if (sick && emergency) throw new OpError("a leave is either sick or emergency leave, not both: which one is it?");
       names.forEach(name => {
         const already = k => eng().awayMark(name, k);
         const kept = use.filter(k => !already(k));
@@ -236,11 +276,11 @@ export function planCommand(doc, req, live, nowMs) {
         });
         runs.forEach(run => {
           const id = "lv-cmd-" + cmd + "-" + (++seq);
-          cal.leaves.push({ id, name, start: run[0], end: run[run.length - 1], note: String(op.note || ((sick ? "Off sick, added by " : "Added by ") + by + " via " + via)).slice(0, 200), ...(sick ? { sick: true } : {}), status: "approved", requestedAt: stamp, reviewedAt: stamp, reviewNote: "Approved by " + by + " via " + via });
+          cal.leaves.push({ id, name, start: run[0], end: run[run.length - 1], note: String(op.note || ((sick ? "Off sick, added by " : emergency ? "Emergency leave, added by " : "Added by ") + by + " via " + via)).slice(0, 200), ...(sick ? { sick: true } : {}), ...(emergency ? { emergency: true } : {}), status: "approved", requestedAt: stamp, reviewedAt: stamp, reviewNote: "Approved by " + by + " via " + via });
           undo.leavesAdded.push(id);
           run.forEach(k => touched.add(k));
         });
-        lines.push(name + " is off " + (sick ? "sick " : "") + describeDates(kept) + " (approved leave).");
+        lines.push(name + " is off " + (sick ? "sick " : emergency ? "on emergency leave " : "") + describeDates(kept) + " (approved leave).");
         if (kept.some(isSaturday)) warnings.push(name + " is off on a Saturday: the Weekend Cover sheet decides who works it, so the spot needs a name there");
       });
     },
@@ -307,13 +347,38 @@ export function planCommand(doc, req, live, nowMs) {
       const p = person(op.name, roster);
       const queue = op.queue != null ? queueWord(op.queue) : null;
       if (op.queue != null && !queue) throw new OpError('"' + op.queue + '" is not a queue (Phase 1, VIP or both)');
-      if (!queue && op.shift == null) throw new OpError("move " + p.name + " where? give a queue, a shift, or both");
+      const copy = op.copyFrom != null && String(op.copyFrom).trim() !== "";
+      if (copy && op.shift != null) throw new OpError("give either a shift or a day to copy the hours from, not both");
+      if (!queue && op.shift == null && !copy) throw new OpError("move " + p.name + " where? give a queue, a shift, a day to copy the hours from, or a mix");
       const use = days(op, { saturday: false });
-      const ok = [], text = [], already = [];
+      // copyFrom: the person's hours on one other day, exactly as that day showed them (covers, hand edits and the clock of that day included)
+      let src = null, srcPerson = null, srcOffset = 0;
+      if (copy) {
+        src = sourceDay(op.copyFrom, todayKey);
+        const e0 = eng(), sd = e0.resolveDay(src);
+        srcPerson = sd.people.find(x => x.name === p.name);
+        if (!srcPerson || sd.away.has(p.name)) throw new OpError(p.name + " wasn't working " + dayLabel(src) + ", so there are no hours to copy.");
+        srcOffset = dstSlots(src);
+        // a cover on that day is said in the summary: what was copied is what they actually worked
+        const entries = e0.coveringFor(src, sd).covers.filter(x => x.name === p.name && (x.kind !== "hours" || x.for));
+        const forWho = entries.map(x => x.for).find(Boolean);
+        if (entries.length) lines.push(p.name + (forWho ? " was covering " + forWho + " on " : " was on cover hours on ") + dayLabel(src) + ": the hours copied are the ones " + p.name + " actually worked.");
+      }
+      const ok = [], text = [], already = [], copied = [];
       use.forEach(k => {
         if (!working(p.name, k)) { skipped.push(p.name + " is off on " + dayLabel(k)); return; }
         let sh = null;
         if (op.shift != null) { const r = shiftFor(op.shift, k); sh = r.shift; r.warn.forEach(w => warnings.push(w)); }
+        if (copy) {
+          if (k === src) { skipped.push(dayLabel(k) + " is the day the hours come from: no change"); already.push(k); return; }
+          // the same clock in ET: moved by the hour when a clock change lies between the two days
+          const delta = dstSlots(k) - srcOffset;
+          const h = { kind: "hours", start: srcPerson.start + delta, len: srcPerson.len, brk: srcPerson.brk + delta, split: srcPerson.split ? { at: srcPerson.split.at + delta, after: srcPerson.split.after } : null };
+          if (h.start < 0 || h.start + h.len > SLOTS) { skipped.push(p.name + "'s hours from " + dayLabel(src) + " do not fit the board on " + dayLabel(k)); return; }
+          const cur = eng().resolveDay(k).people.find(x => x.name === p.name);
+          const same = !!cur && cur.start === h.start && cur.len === h.len && cur.brk === h.brk && JSON.stringify(cur.split || null) === JSON.stringify(h.split || null);
+          if (same) { already.push(k); if (!queue) return; } else { sh = h; copied.push({ k, label: shiftLabel(h, k) }); }
+        }
         if (sh && sh.kind === "usual") {
           // nothing to record when the night already shows their usual hours (a cover put on the late shift has already sent the sheet's person back)
           const e = eng(), cur = e.resolveDay(k).people.find(x => x.name === p.name), u = e.rosterUsual(p.name, k);
@@ -326,11 +391,21 @@ export function planCommand(doc, req, live, nowMs) {
         if (sh && !text.length) text.push(shiftLabel(sh, k));
       });
       if (!ok.length && !already.length) throw new OpError("nothing to change for " + p.name + why());
-      if (already.length) {
+      if (already.length && copy) {
+        if (already.includes(src)) lines.push(dayLabel(src) + " is the day the hours come from, so " + p.name + "'s hours there stay as they are.");
+        const same = already.filter(k => k !== src);
+        if (same.length) { skipped.push(p.name + " already works those hours " + describeDates(same)); lines.push(p.name + " already works the hours of " + dayLabel(src) + " " + describeDates(same) + ": no change."); }
+      } else if (already.length) {
         skipped.push(p.name + " is already on usual hours " + describeDates(already));
         lines.push(p.name + " is already on usual hours " + describeDates(already) + ".");
       }
-      if (ok.length) {
+      if (ok.length && copy) {
+        // one sentence per set of hours (a clock change between the days gives two)
+        const groups = new Map();
+        copied.forEach(c => { (groups.get(c.label) || groups.set(c.label, []).get(c.label)).push(c.k); });
+        groups.forEach((keys, label) => lines.push(p.name + " works " + label + " " + describeDates(keys) + ", same as " + dayLabel(src) + "."));
+        if (queue) lines.push(p.name + " moved to " + qLabel(queue) + " " + describeDates(ok) + ".");
+      } else if (ok.length) {
         const bits = [];
         if (queue) bits.push("to " + qLabel(queue));
         if (op.shift != null && text.length) bits.push("to " + text[0]);

@@ -165,9 +165,16 @@ export function makeEngine(cal, live, nowMs) {
     if (shift.kind === "usual") return null;
     if (shift.kind === "late") return { start: lateStartFor(key), len: VIP_LATE_LEN };
     if (shift.kind === "anchor") { const a = ANCHORS[shift.n]; return a ? { start: a.start + off, len: a.len } : null; }
-    return Number.isFinite(shift.start) && Number.isFinite(shift.len) ? { start: shift.start, len: shift.len } : null;
+    return Number.isFinite(shift.start) && Number.isFinite(shift.len) ? { start: shift.start, len: shift.len, brk: shift.brk, split: shift.split } : null;
   }
   function takeHours(p, h) {
+    // hours copied from another day come with their own break and split, exactly as they were
+    if (Number.isFinite(h.brk)) {
+      p.split = null;
+      applyHoursToPerson(p, h.start, h.len, h.brk);
+      if (h.split && Number.isFinite(h.split.at)) p.split = { at: h.split.at, after: h.split.after };
+      return;
+    }
     const late = h.len === VIP_LATE_LEN && (h.start === VIP_LATE_START || h.start === VIP_LATE_START + 2);
     const rel = late ? LATE_BRK_REL : Number.isFinite(p.brk) && Number.isFinite(p.start) ? p.brk - p.start : Math.floor(h.len / 2) - 1;
     p.split = null;
@@ -248,6 +255,8 @@ export function makeEngine(cal, live, nowMs) {
   const approvedLeaves = () => leaves.filter(l => l.status === "approved");
   const onLeave = (name, key) => approvedLeaves().some(l => l.name === name && l.start <= key && key <= l.end);
   const sickOn = (name, key) => approvedLeaves().some(l => l.sick === true && l.name === name && l.start <= key && key <= l.end);
+  // emergency leave: a leave with emergency: true (never both; sick wins if a stored record somehow says both)
+  const emergencyOn = (name, key) => !sickOn(name, key) && approvedLeaves().some(l => l.emergency === true && l.name === name && l.start <= key && key <= l.end);
   function holidayMark(name, key) {
     for (let i = 0; i < holidays.length; i++) {
       if (holidays[i].status !== "confirmed") continue;
@@ -465,6 +474,8 @@ export function makeEngine(cal, live, nowMs) {
     const add = (kind, name, block, note) => {
       const p = name && base.find(x => x.name === name);
       if (!p || gaps.some(g => g.person === name)) return;
+      // the anchor shifts are VIP seats: a Phase 1 rep whose own hours happen to be the same (8pm-5am) does not hold one, so leaving those hours opens nothing
+      if (!rolesOf(p).vip) return;
       const a = ANCHORS.find(x => x.start === p.start && x.len === p.len);
       if (a) gaps.push({ kind, person: name, start: a.start + off, len: a.len, brk: p.brk - p.start, block, note });
     };
@@ -791,7 +802,7 @@ export function makeEngine(cal, live, nowMs) {
     return out;
   }
 
-  return { roster, lateReleased, lateFree, rosterUsual, nightEdits, rolesOf, barsSig, resolveDay, coveringFor, needsCover, vipBlockFor, awayMark, sickOn, lateCoverFor, changesFor, anchorGaps, gapCover, anchorCoverFor, lateStartFor };
+  return { roster, lateReleased, lateFree, rosterUsual, nightEdits, rolesOf, barsSig, resolveDay, coveringFor, needsCover, vipBlockFor, awayMark, sickOn, emergencyOn, lateCoverFor, changesFor, anchorGaps, gapCover, anchorCoverFor, lateStartFor };
 }
 
 // ---------------------------------------------------------------------------------------------------------------- the day for the API
@@ -810,20 +821,27 @@ function coverEntry(key, e) {
   return out;
 }
 
-// -> { away: [{ name, kind: "off" | "pto", sick?: true }], covers: [...], needsCover: [...], rotation: { phase1, lateShift } } for one shift day.
+// the leave's reason on an away entry: sick: true, or emergency: true (neither for an ordinary leave or a holiday)
+function leaveFlag(engine, a, key) {
+  if (engine.sickOn(a.name, key)) return Object.assign(a, { sick: true });
+  if (engine.emergencyOn(a.name, key)) return Object.assign(a, { emergency: true });
+  return a;
+}
+
+// -> { away: [{ name, kind: "off" | "pto", sick?: true, emergency?: true }], covers: [...], needsCover: [...], rotation: { phase1, lateShift } } for one shift day.
 export function coversForDay(engine, key, weekendNames) {
   if (isSunday(key)) return { away: [], covers: [], needsCover: [], rotation: { phase1: null, lateShift: null } };
   if (isSaturday(key)) {
     // a Saturday is the people the Weekend Cover names; there are no covers on it
     const names = (weekendNames || []).filter(Boolean);
-    const away = names.map(n => ({ name: n, kind: engine.awayMark(n, key) })).filter(a => a.kind).map(a => (engine.sickOn(a.name, key) ? Object.assign(a, { sick: true }) : a));
+    const away = names.map(n => ({ name: n, kind: engine.awayMark(n, key) })).filter(a => a.kind).map(a => leaveFlag(engine, a, key));
     return { away, covers: [], needsCover: [], rotation: { phase1: null, lateShift: null } };
   }
   const day = engine.resolveDay(key);
   const { covers } = engine.coveringFor(key, day);
   const blk = engine.vipBlockFor(key) || {};
   const away = day.people.filter(p => day.away.has(p.name)).map(p => (({ name: p.name, kind: engine.awayMark(p.name, key) || "pto" })))
-    .map(a => (engine.sickOn(a.name, key) ? Object.assign(a, { sick: true }) : a))
+    .map(a => leaveFlag(engine, a, key))
     .sort((a, b) => a.name.localeCompare(b.name));
   return {
     away,

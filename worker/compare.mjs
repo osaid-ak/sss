@@ -210,6 +210,17 @@ for (let i = 0; i < Math.max(8, Math.floor(runs / 6)); i++) {
   totals.sanitize = 1;
   if (!(out[0] && out[0].shift && out[0].shift.kind === "usual")) bad.push("sanitize: a shift of kind usual was dropped");
   if (!(out[1] && out[1].release === true)) bad.push("sanitize: a takeover's release was dropped");
+  // hours copied from another day keep their break and split through a save
+  raw.changes = { "2026-12-01": [{ id: "h1", type: "shift", name: "Ivan", shift: { kind: "hours", start: 8, len: 18, brk: 16, split: { at: 12, after: "vip" } } }, { id: "h2", type: "shift", name: "Ivan", shift: { kind: "hours", start: 8, len: 18 } }] };
+  const hs = (pg.sanitizeData(raw).changes || {})["2026-12-01"] || [];
+  if (!(hs[0] && hs[0].shift.brk === 16 && hs[0].shift.split && hs[0].shift.split.at === 12 && hs[0].shift.split.after === "vip")) bad.push("sanitize: the break and split of copied hours were dropped");
+  if (!(hs[1] && hs[1].shift.brk === undefined && hs[1].shift.split === undefined)) bad.push("sanitize: plain hours gained a break or split");
+  // leave reasons survive a save, and a record that says both is read as sick
+  raw.leaves = [{ id: "lx1", name: "Ivan", start: "2026-12-01", end: "2026-12-01", status: "approved", emergency: true }, { id: "lx2", name: "Ivan", start: "2026-12-02", end: "2026-12-02", status: "approved", sick: true, emergency: true }, { id: "lx3", name: "Ivan", start: "2026-12-03", end: "2026-12-03", status: "approved" }];
+  const lv = pg.sanitizeData(raw).leaves || [];
+  if (!(lv[0] && lv[0].emergency === true && lv[0].sick === false)) bad.push("sanitize: emergency leave was dropped");
+  if (!(lv[1] && lv[1].sick === true && lv[1].emergency === false)) bad.push("sanitize: a leave that says both must read as sick only");
+  if (!(lv[2] && lv[2].sick === false && lv[2].emergency === false)) bad.push("sanitize: an ordinary leave gained a reason");
 }
 totals.mismatches = bad.length;
 console.log("compare:", JSON.stringify(totals));

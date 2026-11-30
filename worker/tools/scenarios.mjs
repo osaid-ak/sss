@@ -13,7 +13,7 @@ export function applyScenario(page, seed, opts, base) {
   const day = i => keyOf(new Date(b.getTime() + i * 86400000));
   const weekday = key => { const w = new Date(key + "T00:00:00Z").getUTCDay(); return w !== 0 && w !== 6; };
   data.leaves = []; data.holidays = [];
-  if (opts.leaves) for (let i = 0; i < opts.leaves; i++) { const s = Math.floor(r() * 85), len = Math.floor(r() * 3); data.leaves.push({ id: "fz" + seed + "_" + i, name: pick(names), start: day(s), end: day(s + len), status: "approved", note: "" }); }
+  if (opts.leaves) for (let i = 0; i < opts.leaves; i++) { const s = Math.floor(r() * 85), len = Math.floor(r() * 3); data.leaves.push({ id: "fz" + seed + "_" + i, name: pick(names), start: day(s), end: day(s + len), status: "approved", note: "", ...(r() < 0.25 ? { sick: true } : r() < 0.25 ? { emergency: true } : {}) }); }
   if (opts.holidays) {
     const offs = {};
     for (let i = 0; i < opts.holidays; i++) { const k = day(Math.floor(r() * 85)); offs[k] = offs[k] || {}; offs[k][pick(names)] = r() < 0.5 ? "off" : "pto"; }
@@ -34,14 +34,16 @@ export function applyScenario(page, seed, opts, base) {
   }
   if (opts.changes) {
     data.changes = {};
+    // hours, sometimes copied from another day with their own break and split
+    const hoursShift = () => { const start = Math.floor(r() * 14), sh = { kind: "hours", start, len: 18 }; if (r() < 0.5) { sh.brk = start + 2 + Math.floor(r() * 12); if (r() < 0.3) sh.split = { at: start + 4 + Math.floor(r() * 8), after: r() < 0.5 ? "phase1" : "vip" }; } return sh; };
     let n = 0;
     for (let i = 0; i < opts.changes; i++) {
       const key = day(Math.floor(r() * 85)); if (!weekday(key)) continue;
       const t = pick(["queue", "shift", "takeover", "swap"]); const id = "chg-fz-" + (n++);
       const rec = { id, cmd: "fz", type: t, by: "Fuzz", via: "test", at: "x" };
       if (t === "queue") { rec.name = pick(names); rec.queue = pick(["phase1", "vip", "both"]); }
-      else if (t === "shift") { rec.name = pick(names); const k = pick(["late", "anchor", "hours", "usual"]); rec.shift = k === "usual" ? { kind: "usual" } : k === "late" ? { kind: "late" } : k === "anchor" ? { kind: "anchor", n: Math.floor(r() * 3) } : { kind: "hours", start: Math.floor(r() * 14), len: 18 }; }
-      else if (t === "takeover") { rec.name = pick(names); rec.from = pick(names); if (rec.name === rec.from) continue; if (r() < 0.3) rec.release = true; if (r() < 0.6) { const k = pick(["late", "anchor", "hours"]); rec.shift = k === "late" ? { kind: "late" } : k === "anchor" ? { kind: "anchor", n: Math.floor(r() * 3) } : { kind: "hours", start: Math.floor(r() * 14), len: 18 }; } }
+      else if (t === "shift") { rec.name = pick(names); const k = pick(["late", "anchor", "hours", "usual"]); rec.shift = k === "usual" ? { kind: "usual" } : k === "late" ? { kind: "late" } : k === "anchor" ? { kind: "anchor", n: Math.floor(r() * 3) } : hoursShift(); }
+      else if (t === "takeover") { rec.name = pick(names); rec.from = pick(names); if (rec.name === rec.from) continue; if (r() < 0.3) rec.release = true; if (r() < 0.6) { const k = pick(["late", "anchor", "hours"]); rec.shift = k === "late" ? { kind: "late" } : k === "anchor" ? { kind: "anchor", n: Math.floor(r() * 3) } : hoursShift(); } }
       else { rec.a = pick(names); rec.b = pick(names); if (rec.a === rec.b) continue; }
       (data.changes[key] = data.changes[key] || []).push(rec);
     }
