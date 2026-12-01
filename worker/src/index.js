@@ -79,11 +79,28 @@ function emailList(value) {
 }
 function superEmails(env) { return emailList(env.SUPER_ADMIN); }
 function isSuper(env, email) { return superEmails(env).includes(String(email || "").trim().toLowerCase()); }
+// The allowed list and the roles are read on every request, and a KV read counts against a daily limit (100,000 on the Cloudflare free plan), so the two
+// values are kept in memory for 30 seconds (KV itself can take about as long to show a change in another location). Writes made here update the copy at
+// once, and the Users panel always reads fresh. KV_CACHE_MS = 0 turns it off.
+const KV_MEMO_MS = 30000;
+const kvMemo = new Map();
+async function kvRead(env, key, fresh) {
+  const ttl = env.KV_CACHE_MS != null && String(env.KV_CACHE_MS) !== "" ? Number(env.KV_CACHE_MS) : KV_MEMO_MS;
+  const hit = kvMemo.get(key);
+  if (!fresh && ttl > 0 && hit && Date.now() - hit.at < ttl) return hit.value;
+  const value = await env.ROLES.get(key);
+  kvMemo.set(key, { at: Date.now(), value });
+  return value;
+}
+async function kvWrite(env, key, value) {
+  await env.ROLES.put(key, value);
+  kvMemo.set(key, { at: Date.now(), value });
+}
 // People added or removed from the app are kept in the ROLES store, on top of the ALLOWED_EMAILS secret.
-async function storedUsers(env) {
+async function storedUsers(env, fresh) {
   if (!env.ROLES) return { added: [], removed: [] };
   try {
-    const u = JSON.parse((await env.ROLES.get("users")) || "{}") || {};
+    const u = JSON.parse((await kvRead(env, "users", fresh)) || "{}") || {};
     return { added: Array.isArray(u.added) ? u.added : [], removed: Array.isArray(u.removed) ? u.removed : [] };
   } catch (e) { return { added: [], removed: [] }; }
 }
@@ -98,9 +115,9 @@ async function isAllowed(env, email) {
   if (!email) return false;
   return (await accessSet(env)).has(String(email).trim().toLowerCase());
 }
-async function storedRoles(env) {
+async function storedRoles(env, fresh) {
   if (!env.ROLES) return {};
-  try { return JSON.parse((await env.ROLES.get("roles")) || "{}") || {}; } catch (e) { return {}; }
+  try { return JSON.parse((await kvRead(env, "roles", fresh)) || "{}") || {}; } catch (e) { return {}; }
 }
 // "super", "admin" or "member"
 async function roleOf(env, email, stored) {
@@ -379,8 +396,8 @@ async function callback(request, env) {
 
 const RANK = { super: 0, admin: 1, member: 2 };
 async function listUsers(env) {
-  const stored = await storedRoles(env);
-  const emails = [...await accessSet(env)];
+  const stored = await storedRoles(env, true);
+  const emails = [...await accessSet(env, await storedUsers(env, true))];
   const users = [];
   for (const email of emails) users.push({ email, role: await roleOf(env, email, stored) });
   users.sort((a, b) => (RANK[a.role] - RANK[b.role]) || a.email.localeCompare(b.email));
@@ -397,8 +414,9 @@ async function userAction(request, env, actorEmail) {
   const action = (body && body.action) || "role";
   const target = String((body && body.email) || "").trim().toLowerCase();
   const role = body && body.role;
-  const stored = await storedRoles(env);
-  const users = await storedUsers(env);
+  // the Users panel changes the stored lists, so it works from a fresh read, never from the short in-memory copy
+  const stored = await storedRoles(env, true);
+  const users = await storedUsers(env, true);
 
   if (action === "add") {
     if (!EMAIL_RE.test(target)) return json({ error: "Enter a valid email address." }, 400);
@@ -408,8 +426,8 @@ async function userAction(request, env, actorEmail) {
     users.removed = users.removed.filter(x => String(x).toLowerCase() !== target);
     if (!emailList(env.ALLOWED_EMAILS).includes(target) && !users.added.includes(target)) users.added.push(target);
     stored[target] = role;
-    await env.ROLES.put("users", JSON.stringify(users));
-    await env.ROLES.put("roles", JSON.stringify(stored));
+    await kvWrite(env, "users", JSON.stringify(users));
+    await kvWrite(env, "roles", JSON.stringify(stored));
     await logEvent(env, request, "user added", actorEmail, target + " as " + role);
     return json({ ok: true, users: await listUsers(env) });
   }
@@ -424,15 +442,15 @@ async function userAction(request, env, actorEmail) {
     users.added = users.added.filter(x => String(x).toLowerCase() !== target);
     if (emailList(env.ALLOWED_EMAILS).includes(target) && !users.removed.includes(target)) users.removed.push(target);
     delete stored[target];
-    await env.ROLES.put("users", JSON.stringify(users));
-    await env.ROLES.put("roles", JSON.stringify(stored));
+    await kvWrite(env, "users", JSON.stringify(users));
+    await kvWrite(env, "roles", JSON.stringify(stored));
     await logEvent(env, request, "user removed", actorEmail, target);
     return json({ ok: true, users: await listUsers(env) });
   }
 
   if (role !== "admin" && role !== "member") return json({ error: "role must be admin or member" }, 400);
   stored[target] = role;
-  await env.ROLES.put("roles", JSON.stringify(stored));
+  await kvWrite(env, "roles", JSON.stringify(stored));
   await logEvent(env, request, "role changed", actorEmail, target + " to " + role);
   return json({ ok: true, users: await listUsers(env) });
 }
@@ -456,7 +474,7 @@ export function backupsToKeep(keys, now) {
   return keep;
 }
 // Who has the calendar open right now (kept in memory only; a browser says so every 20 seconds and an entry that goes quiet drops off).
-const PRESENCE_TTL_MS = 100 * 1000;
+const PRESENCE_TTL_MS = 150 * 1000;
 export class PlanStore {
   constructor(state) { this.state = state; this.presence = new Map(); }
   // One entry per open tab; a person with several tabs counts as active if any of them is.

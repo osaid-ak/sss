@@ -866,5 +866,33 @@ check("with no keys configured every call is refused", (await keyed("/api/v1/int
   check("copy: the stored change carries the break and split and who asked, and nothing is stored on the source day by the copy itself", stored.shift.kind === "hours" && Number.isFinite(stored.shift.brk) && "split" in stored.shift && stored.by === "Ann" && stored.via === "Slack" && c4.cal.changes["2026-12-02"].length === 1);
 }
 
+// 12. the free plan's daily KV read limit: the allowed list and roles are kept in memory for a short while, and writes and the Users panel stay exact
+{
+  const realGet = env.ROLES.get;
+  let reads = 0;
+  env.ROLES.get = async k => { reads++; return realGet(k); };
+  try {
+    await (await get("/api/me", ann.session)).text();            // warms the copy
+    reads = 0;
+    for (let i = 0; i < 12; i++) await (await get("/api/me", ann.session)).text();
+    for (let i = 0; i < 12; i++) await (await post("/api/presence", ann.session, { tab: "mm", state: "active" })).text();
+    check("KV reads: 24 signed-in requests read the allowed list and roles from KV at most once each, not on every request", reads <= 2);
+    env.KV_CACHE_MS = "0";
+    reads = 0;
+    for (let i = 0; i < 5; i++) await (await get("/api/me", ann.session)).text();
+    check("KV reads: KV_CACHE_MS = 0 switches the memory copy off (every request reads KV again)", reads >= 5);
+    delete env.KV_CACHE_MS;
+    // a fresh read for the Users panel: a role changed straight in KV is seen by the panel at once, a person added through the panel is allowed at once
+    reads = 0;
+    const ul = await (await get("/api/users", ann.session)).json();
+    check("KV reads: the Users panel reads fresh (it always goes to KV)", Array.isArray(ul.users) && reads >= 2);
+    const add = await post("/api/users", ann.session, { action: "add", email: "memo.test@example.com", role: "member" });
+    const addBody = await add.json();
+    check("KV reads: a person added in the Users panel shows in the list at once", add.status === 200 && addBody.users.some(u => u.email === "memo.test@example.com"));
+    const rm = await post("/api/users", ann.session, { action: "remove", email: "memo.test@example.com" });
+    check("KV reads: ...and removing them takes effect at once as well", rm.status === 200 && !(await rm.json()).users.some(u => u.email === "memo.test@example.com"));
+  } finally { env.ROLES.get = realGet; delete env.KV_CACHE_MS; }
+}
+
 console.log(failed ? failed + " failed" : "all passed");
 process.exit(failed ? 1 : 0);

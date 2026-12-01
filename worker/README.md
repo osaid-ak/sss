@@ -72,4 +72,4 @@ Admins and the Super Admin see the latest 500 sign-ins, refused sign-ins, sign-o
 
 ## Who is viewing
 
-`POST /api/presence` (signed in, body `{tab, state}`) is the page's heartbeat for the avatar strip in the header. The worker keeps it in memory in the Durable Object only (no storage, no log) and returns `{people: [{name, email, state}]}`; entries expire after 100 seconds.
+`POST /api/presence` (signed in, body `{tab, state}`) is the page's heartbeat for the avatar strip in the header. The worker keeps it in memory in the Durable Object only (no storage, no log) and returns `{people: [{name, email, state}]}`; entries expire after 150 seconds; the page posts every 30 seconds while active and every 60 while idle or hidden, to keep inside the free plan's daily limits (see AGENTS.md, Cost). The allowed list and roles read from KV are kept in memory for 30 seconds (`KV_CACHE_MS` overrides it).
