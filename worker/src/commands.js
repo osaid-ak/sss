@@ -289,27 +289,37 @@ export function planCommand(doc, req, live, nowMs) {
       const names = (Array.isArray(op.people) ? op.people : [op.name]).map(n => person(n, roster).name);
       const use = days(op, { saturday: true });
       names.forEach(name => {
-        const cut = new Set(use);
         let changed = false;
-        cal.leaves.slice().forEach(l => {
-          if (l.name !== name || l.status !== "approved") return;
-          const overlap = use.filter(k => l.start <= k && k <= l.end);
-          if (!overlap.length) return;
-          changed = true;
-          undo.leavesBefore.push(clone(l));
-          const lo = overlap[0], hi = overlap[overlap.length - 1];
-          const pieces = [];
-          if (l.start < lo) pieces.push(Object.assign({}, l, { end: addDays(lo, -1) }));
-          pieces.push(Object.assign({}, l, { id: "lv-cmd-" + cmd + "-" + (++seq), start: lo, end: hi, status: "cancelled", reviewNote: "Back early (" + by + " via " + via + ")" }));
-          if (hi < l.end) pieces.push(Object.assign({}, l, { id: "lv-cmd-" + cmd + "-" + (++seq), start: addDays(hi, 1) }));
-          const at = cal.leaves.indexOf(l);
-          cal.leaves.splice(at, 1, ...pieces);
-          pieces.slice(1).forEach(pc => undo.leavesAdded.push(pc.id));
-          overlap.forEach(k => touched.add(k));
+        // each run of days named (a Sunday between two days does not break it) is cut out of the leave on its own, so days that were not named stay on leave
+        const runs = [];
+        use.forEach(k => {
+          const last = runs[runs.length - 1];
+          const gap = last ? (Date.parse(k) - Date.parse(last[last.length - 1])) / 86400000 : 0;
+          const sundayOnly = gap === 2 && new Date(Date.parse(last[last.length - 1]) + 86400000).getUTCDay() === 0;
+          if (last && (gap === 1 || sundayOnly)) last.push(k); else runs.push([k]);
+        });
+        runs.forEach(run => {
+          cal.leaves.slice().forEach(l => {
+            if (l.name !== name || l.status !== "approved") return;
+            const overlap = run.filter(k => l.start <= k && k <= l.end);
+            if (!overlap.length) return;
+            changed = true;
+            // what undo puts back: the leave as it was before this command (a piece this command made itself is removed again, never restored)
+            if (!String(l.id).startsWith("lv-cmd-" + cmd + "-") && !undo.leavesBefore.some(x => x.id === l.id)) undo.leavesBefore.push(clone(l));
+            const lo = overlap[0], hi = overlap[overlap.length - 1];
+            const pieces = [];
+            if (l.start < lo) pieces.push(Object.assign({}, l, { end: addDays(lo, -1) }));
+            pieces.push(Object.assign({}, l, { id: "lv-cmd-" + cmd + "-" + (++seq), start: lo, end: hi, status: "cancelled", reviewNote: "Back early (" + by + " via " + via + ")" }));
+            if (hi < l.end) pieces.push(Object.assign({}, l, { id: "lv-cmd-" + cmd + "-" + (++seq), start: addDays(hi, 1) }));
+            const at = cal.leaves.indexOf(l);
+            cal.leaves.splice(at, 1, ...pieces);
+            // every piece with a new id is removed again by undo (the one that keeps the original id is put back from leavesBefore)
+            pieces.forEach(pc => { if (pc.id !== l.id) undo.leavesAdded.push(pc.id); });
+            overlap.forEach(k => touched.add(k));
+          });
         });
         if (changed) lines.push(name + " is back " + describeDates(use) + " (leave cancelled for those days).");
         else skipped.push(name + " has no approved leave on those days");
-        cut.clear();
       });
     },
 

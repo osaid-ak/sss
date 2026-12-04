@@ -894,5 +894,41 @@ check("with no keys configured every call is refused", (await keyed("/api/v1/int
   } finally { env.ROLES.get = realGet; delete env.KV_CACHE_MS; }
 }
 
+// 13. review fixes: "back" for separate days and its undo, dates written loosely or far apart, one person's presence tabs
+{
+  const away = (cal, k) => makeEngine(cal, null, NOW).awayMark("Jawad", k);
+  const off5 = planCommand(cmdDoc, { commandId: "r-off5", today: "2026-11-18", actor: { email: "ann@example.com" }, ops: [{ op: "off", people: ["jawad"], dates: "2026-11-23 to 2026-11-27" }] }, null, NOW);
+  const docOff = { updatedAt: "x", calendar: off5.cal };
+  const bk = planCommand(docOff, { commandId: "r-back1", today: "2026-11-18", actor: { email: "ann@example.com" }, ops: [{ op: "back", people: ["jawad"], dates: { dates: ["2026-11-23", "2026-11-25"] } }] }, null, NOW);
+  check("back: two separate days come off the leave and the day between stays on it (Mon and Wed back, Tue, Thu, Fri still off)", bk.ok && !away(bk.cal, "2026-11-23") && away(bk.cal, "2026-11-24") && !away(bk.cal, "2026-11-25") && away(bk.cal, "2026-11-26") && away(bk.cal, "2026-11-27"));
+  const un = undoCommand({ updatedAt: "x", calendar: bk.cal }, { undo: bk.undo, summary: bk.result.summary }, NOW);
+  const shape = cal => JSON.stringify(cal.leaves.map(l => [l.id, l.start, l.end, l.status]).sort());
+  check("back: undo puts the leave back exactly as it was (the same single leave, no cancelled duplicate left behind)", shape(un.cal) === shape(off5.cal) && !un.cal.leaves.some(l => l.status === "cancelled"));
+  const bk2 = planCommand(docOff, { commandId: "r-back2", today: "2026-11-18", actor: { email: "ann@example.com" }, ops: [{ op: "back", people: ["jawad"], dates: "2026-11-23" }] }, null, NOW);
+  const un2 = undoCommand({ updatedAt: "x", calendar: bk2.cal }, { undo: bk2.undo, summary: bk2.result.summary }, NOW);
+  check("back: a leave that starts on the day that comes back is restored exactly by undo too", bk2.ok && !away(bk2.cal, "2026-11-23") && away(bk2.cal, "2026-11-24") && shape(un2.cal) === shape(off5.cal));
+  // dates given as objects
+  const t0 = Date.now();
+  let r1; try { r1 = resolveDates({ from: "2000-01-01", to: "2100-12-31" }, "2026-11-18"); } catch (e) { r1 = { error: e.message }; }
+  check("dates: a huge { from, to } range is refused straight away, not walked day by day", r1.error && /more than 62 days/.test(r1.error) && Date.now() - t0 < 200);
+  let r2; try { r2 = resolveDates({ dates: ["2026-12-5", "2026-12-07"] }, "2026-11-18"); } catch (e) { r2 = { error: e.message }; }
+  check("dates: a date written as 2026-12-5 is stored as 2026-12-05", r2.dates && r2.dates.join() === "2026-12-05,2026-12-07");
+  let r3; try { r3 = resolveDates({ from: "2026-12-01", to: "zzz" }, "2026-11-18"); } catch (e) { r3 = { error: e.message }; }
+  check("dates: an end that is not a date is refused with the reason", r3.error && /not valid/.test(r3.error));
+  // a hand edit made after a swap must win over the edit the swap already folded in (nested roles and split used to compare as equal)
+  const { dropFoldedEdits } = await import("./src/covers.js");
+  const swapRec = [{ type: "swap", a: "Ivan", b: "Raza", edited: { a: { roles: { vip: false, phase1: true }, split: { at: 10, after: "vip" } } } }];
+  const kept1 = dropFoldedEdits({ Ivan: { roles: { vip: true, phase1: false }, split: { at: 10, after: "vip" } } }, swapRec);
+  const kept2 = dropFoldedEdits({ Ivan: { roles: { vip: false, phase1: true }, split: { at: 12, after: "vip" } } }, swapRec);
+  const dropped = dropFoldedEdits({ Ivan: { split: { after: "vip", at: 10 }, roles: { phase1: true, vip: false } } }, swapRec);
+  check("swap edits: a later edit of only the roles, or only the split, is kept; the identical edit the swap already folded in is dropped", !!kept1.Ivan && !!kept2.Ivan && !dropped.Ivan);
+  // one person cannot fill the presence list with made-up tabs
+  const ps = new PlanStore({});
+  const t = Date.now();
+  for (let i = 0; i < 40; i++) ps.beat("ann@example.com", "spam" + i, "active", t + i);
+  const list = ps.beat("bob@example.com", "bobtab", "active", t + 50);
+  check("presence: one person's tabs are capped at 10 (the oldest go first), so made-up tab names cannot fill the list or hide anyone else", ps.presence.size === 11 && list.length === 2 && list.some(p => p.email === "bob@example.com"));
+}
+
 console.log(failed ? failed + " failed" : "all passed");
 process.exit(failed ? 1 : 0);

@@ -154,11 +154,20 @@ export function resolveDates(spec, todayKey) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(todayKey || "")) fail("today's date is missing");
   let dates = [];
   if (spec && typeof spec === "object") {
-    if (Array.isArray(spec.dates)) dates = spec.dates.map(String);
-    else if (spec.from) dates = span(String(spec.from), String(spec.to || spec.from));
+    const canon = v => { const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(String(v).trim()); return m ? makeKey(Number(m[1]), Number(m[2]), Number(m[3])) : null; };
+    if (Array.isArray(spec.dates)) {
+      if (spec.dates.length > 62) fail("that is more than 62 days; give a shorter range");
+      dates = spec.dates.map(canon);
+    } else if (spec.from) {
+      const a = canon(spec.from), b = canon(spec.to || spec.from);
+      if (!a || !b) fail("those dates are not valid (use YYYY-MM-DD)");
+      if (b < a) fail("the end (" + dayLabel(b) + ") is before the start (" + dayLabel(a) + ")");
+      if ((Date.parse(b) - Date.parse(a)) / 86400000 >= 62) fail("that is more than 62 days; give a shorter range");
+      dates = span(a, b);
+    }
     else if (spec.text) return resolveDates(String(spec.text), todayKey);
     else fail("no dates were given");
-    if (!dates.length || dates.some(k => !makeKey(...k.split("-").map(Number)))) fail("those dates are not valid (use YYYY-MM-DD)");
+    if (!dates.length || dates.some(k => !k)) fail("those dates are not valid (use YYYY-MM-DD)");
     if (dates.length > 62) fail("that is more than 62 days; give a shorter range");
   } else {
     let text = String(spec || "").toLowerCase().replace(/[,;]+\s*$/, "").replace(/\s+/g, " ").trim();

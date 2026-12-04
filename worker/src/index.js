@@ -21,7 +21,8 @@
 //   WRITE_KEYS      the same format, for the Slack /calendar bot only: a read key can never write, and a write key is not accepted for reading
 //   API_KEYS        comma-separated label:key pairs for automations, e.g. intercom:<long random string> (one label per automation, so one can be revoked alone)
 // Role changes, added people and removed people made in the app are kept in the ROLES key-value store. Roles win over ADMIN_EMAILS.
-// ALLOWED_EMAILS is re-read on every request, so removing an email locks that person out immediately.
+// ALLOWED_EMAILS is re-read on every request, so removing an email locks that person out; the people and roles kept in the ROLES store are held in memory for
+// 30 seconds per server (kvRead), so a removal made in the app can take up to that long to reach every server. Signing in always reads them fresh.
 
 import { intercomPlan, shiftDayAt, validDate } from "./intercom.js";
 import { readSheetsLive } from "./sheets.js";
@@ -111,9 +112,9 @@ async function accessSet(env, users) {
   superEmails(env).forEach(x => set.add(x));
   return set;
 }
-async function isAllowed(env, email) {
+async function isAllowed(env, email, fresh) {
   if (!email) return false;
-  return (await accessSet(env)).has(String(email).trim().toLowerCase());
+  return (await accessSet(env, fresh ? await storedUsers(env, true) : undefined)).has(String(email).trim().toLowerCase());
 }
 async function storedRoles(env, fresh) {
   if (!env.ROLES) return {};
@@ -381,7 +382,7 @@ async function callback(request, env) {
   if (!meRes.ok) return failed("Could not read your Google email.");
   const me = await meRes.json();
   // The Google token is not kept: it was only needed to learn who signed in.
-  if (!me || me.email_verified !== true || !(await isAllowed(env, me.email))) {
+  if (!me || me.email_verified !== true || !(await isAllowed(env, me.email, true))) {
     await logEvent(env, request, "sign-in refused", me && me.email, me && me.email_verified !== true ? "email not verified" : "not on the list");
     return new Response(denied().body, { status: 403, headers: Object.assign({ "Content-Type": "text/html; charset=utf-8", "Set-Cookie": cookie(STATE_COOKIE, "", 0) }, HEADERS) });
   }
@@ -482,7 +483,12 @@ export class PlanStore {
     for (const [k, v] of this.presence) if (now - v.at > PRESENCE_TTL_MS) this.presence.delete(k);
     const key = email + "|" + tab;
     if (state === "gone") this.presence.delete(key);
-    else if (this.presence.size < 500) this.presence.set(key, { email, state: state === "idle" ? "idle" : "active", at: now });
+    else {
+      // a person's tabs are capped (the oldest goes first), so nobody can fill the list with made-up tab names
+      const mine = [...this.presence.entries()].filter(([k, v]) => v.email === email && k !== key).sort((a, b) => a[1].at - b[1].at);
+      while (mine.length >= 10) this.presence.delete(mine.shift()[0]);
+      if (this.presence.size < 500) this.presence.set(key, { email, state: state === "idle" ? "idle" : "active", at: now });
+    }
     const by = new Map();
     for (const v of this.presence.values()) {
       const cur = by.get(v.email);
@@ -705,6 +711,8 @@ async function calendarApi(request, env, url) {
       if (done) return json(Object.assign({}, done, { replayed: true }));
     }
     for (let attempt = 0; attempt < 3; attempt++) {
+      // a second delivery of the same command that arrives while the first is still being saved must not apply it again
+      if (!dryRun && attempt > 0) { const again = await kvGet("cmd-" + id); if (again) return json(Object.assign({}, again, { replayed: true })); }
       const doc = await readDoc();
       if (!doc) return json({ ok: false, error: "the team plan is empty or unavailable" }, 503);
       const live = await readSheetsLive();

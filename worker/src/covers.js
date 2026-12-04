@@ -27,7 +27,6 @@ const ANCHORS = [{ start: 2, len: 18 }, { start: 4, len: 18 }, { start: 8, len: 
 const KEY = /^\d{4}-\d{2}-\d{2}$/;
 
 const clone = v => JSON.parse(JSON.stringify(v));
-const addDaysK = (key, n) => { const [y, m, d] = key.split("-").map(Number); return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10); };
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const pad = n => String(n).padStart(2, "0");
 function slotLabel(s) {
@@ -79,8 +78,10 @@ const queueFromRoles = r => (r.phase1 && r.vip ? "both" : r.phase1 ? "phase1" : 
 
 // ---------------------------------------------------------------------------------------------------------------- the engine
 // The hand edits a swap already took into account (it recorded each person's shift as it was then) must not be put back on top of the swap.
+// a deep comparison with the keys in a fixed order (an array replacer in JSON.stringify would hide every nested key not named at the top level)
+const stableJson = v => JSON.stringify(v, (k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, key) => { o[key] = x[key]; return o; }, {}) : x));
 export function dropFoldedEdits(ovr, list) {
-  const same = (x, y) => JSON.stringify(x, Object.keys(x || {}).sort()) === JSON.stringify(y, Object.keys(y || {}).sort());
+  const same = (x, y) => stableJson(x || null) === stableJson(y || null);
   let out = null;
   (list || []).forEach(c => {
     if (c.type !== "swap" || !c.edited) return;
